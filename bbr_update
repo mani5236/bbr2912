@@ -1,0 +1,400 @@
+/*============================================================================
+ * BBRv2 FIXES — COMPLETE PATCH REFERENCE (single copy-paste document)
+ *
+ * FOUR required edits + ONE optional cleanup.
+ * Files: bbr2.c, tcp_bbr2.c (optional: tcp_output.c)
+ * No other files need changing.
+ *============================================================================*/
+
+
+/*============================================================================
+ * FIX 1 — bbr2.c :: set_pacing_rate()
+ *
+ * WHY (root cause):
+ *   You added the line
+ *       b->pacing_gain = bbr2_bdp(b, b->bw, b->pacing_gain);
+ *   for testing. bbr2_bdp() returns a BYTE COUNT (e.g. 383,585), but
+ *   pacing_gain must be a THOUSANDTHS GAIN (e.g. 2770 = 2.77x). Assigning
+ *   a byte count to pacing_gain turns it into a gigantic multiplier. On
+ *   the next ACK that huge value is fed back into bbr2_bdp(), which
+ *   multiplies again -> exponential growth -> uint64_t overflow -> wrap
+ *   to a tiny value.
+ *
+ *   Your log screenshot proves this:
+ *       from BBR2 SEND LIMIT is: -------- 58
+ *       from BBR2 BDP the value of B=MIN_RTT_US is: ....... 702993
+ *       from BBR2 SEND LIMIT is: -------- 80106
+ *       ...
+ *       from BBR2 SEND LIMIT is: -------- 6823687
+ *   SEND LIMIT oscillates 58 bytes <-> 6.8 MB. When limit=58, every send
+ *   is denied -> no ACKs generated -> inflight never drains -> throughput
+ *   collapses to 10-20 Mbps. Then it wraps and bursts to 6.8 MB. That is
+ *   the wild fluctuation.
+ *
+ *   The three printf()s fire on every ACK (adding jitter), and the
+ *   "if (b->bw < 10Mbps) b->bw = 10Mbps" line masks the real estimate.
+ *============================================================================*/
+
+/*---------------- PREVIOUS CODE ----------------*/
+static void set_pacing_rate(struct bbr2_ctx *b)
+{
+	uint64_t rate;
+
+	if (b->bw == 0)
+		return;
+	/* 1 % below the estimate so a standing queue can drain */
+	rate = b->bw / UNIT * b->pacing_gain / 100 * 99;
+	rate = max64(rate, MIN_PACING_RATE);
+	/* before the pipe is full the rate may only rise */
+	if (b->filled_pipe || rate > b->pacing_rate)
+		b->pacing_rate = rate;
+
+	printf("FROM set_pacing_rate FUNCTION b->bw is:......................%d\n ",b->bw);
+	printf("FROM set_pacing_rate FUNCTION b->min_rtt_us is:......................%d\n ",b->min_rtt_us);
+	
+	if(b->bw < 1000 * 1000 * 10)
+		b->bw = 10 * 1000 * 1000;
+	b->pacing_gain = bbr2_bdp(b,b->bw,b->pacing_gain);
+	
+
+	printf("FROM set_pacing_rate FUNCTION b->pacing_rate is:......................%d\n ",b->pacing_rate);
+}
+
+/*---------------- NEW CODE ----------------*/
+static void set_pacing_rate(struct bbr2_ctx *b)
+{
+	uint64_t rate;
+
+	if (b->bw == 0)
+		return;
+	/* 1 % below the estimate so a standing queue can drain */
+	rate = b->bw / UNIT * b->pacing_gain / 100 * 99;
+	rate = max64(rate, MIN_PACING_RATE);
+	/* before the pipe is full the rate may only rise */
+	if (b->filled_pipe || rate > b->pacing_rate)
+		b->pacing_rate = rate;
+}
+
+/* What changed: deleted 3 printfs, deleted
+ * "if (b->bw < 10Mbps) b->bw = 10Mbps;", deleted
+ * "b->pacing_gain = bbr2_bdp(b,b->bw,b->pacing_gain);", deleted final printf */
+
+
+/*============================================================================
+ * FIX 2 — bbr2.c :: debug printfs in bbr2_send_limit() and bbr2_bdp()
+ *
+ * WHY:
+ *   Your screenshot (image 3) shows these printing on every call:
+ *       from BBR2 SEND LIMIT is: -------- 58
+ *       from BBR2 BDP the value of B=MIN_RTT_US is: ....... 702993
+ *   They run in the hot path and add scheduling jitter. Delete ONLY the
+ *   printf lines; keep the calculation and return unchanged.
+ *============================================================================*/
+
+/*---------------- PREVIOUS CODE (bbr2_send_limit) ----------------*/
+uint64_t bbr2_send_limit(const struct bbr2_ctx *b)
+{
+	uint64_t limit;
+
+	if (b->bw == 0 || b->min_rtt_us == BBR2_INF)
+		return BBR2_INF;
+	limit = bbr2_bdp(b, b->bw, b->pacing_gain);
+	/* bursty ACKs need extra data in flight, except while draining */
+	if (b->pacing_gain >= UNIT)
+		limit += max64(b->extra_acked[0], b->extra_acked[1]);
+	printf("from BBR2 SEND LIMIT is: --------%llu\n", ...);   /* <-- remove */
+	return max64(limit + send_quantum(b), min_cwnd(b));
+}
+
+/*---------------- NEW CODE (bbr2_send_limit) ----------------*/
+uint64_t bbr2_send_limit(const struct bbr2_ctx *b)
+{
+	uint64_t limit;
+
+	if (b->bw == 0 || b->min_rtt_us == BBR2_INF)
+		return BBR2_INF;
+	limit = bbr2_bdp(b, b->bw, b->pacing_gain);
+	/* bursty ACKs need extra data in flight, except while draining */
+	if (b->pacing_gain >= UNIT)
+		limit += max64(b->extra_acked[0], b->extra_acked[1]);
+	return max64(limit + send_quantum(b), min_cwnd(b));
+}
+
+/*---------------- PREVIOUS CODE (bbr2_bdp) ----------------*/
+uint64_t bbr2_bdp(const struct bbr2_ctx *b, uint64_t bw, uint32_t gain)
+{
+	if (b->min_rtt_us == BBR2_INF || bw == 0)
+		return (uint64_t)INIT_CWND_PKTS * b->mss;
+	printf("from BBR2 BDP the value of B=MIN_RTT_US is: .......%llu\n", ...);   /* <-- remove */
+	return bw * b->min_rtt_us / 1000000ull * gain / UNIT;
+}
+
+/*---------------- NEW CODE (bbr2_bdp) ----------------*/
+uint64_t bbr2_bdp(const struct bbr2_ctx *b, uint64_t bw, uint32_t gain)
+{
+	if (b->min_rtt_us == BBR2_INF || bw == 0)
+		return (uint64_t)INIT_CWND_PKTS * b->mss;
+	return bw * b->min_rtt_us / 1000000ull * gain / UNIT;
+}
+
+/* What changed: removed the printf lines only. */
+
+
+/*============================================================================
+ * FIX 3 — tcp_bbr2.c :: tcp_bbr2_pacing_allow()
+ *
+ * WHY:
+ *   Even after FIX 1 restores a sane pacing_gain, the gate must fail-open
+ *   when bbr2_send_limit() returns something unusable. Otherwise one bad
+ *   limit value wedges the connection permanently:
+ *       every send denied -> no ACKs for new data -> inflight never drains
+ *       -> no recovery until the retransmit timer.
+ *   Your log shows inflight=64350 vs cwnd=403767 with sbc=311848 shbi=311848
+ *   (send buffer full, app has data) — exactly the "gate wedged" symptom.
+ *============================================================================*/
+
+/*---------------- PREVIOUS CODE ----------------*/
+int
+tcp_bbr2_pacing_allow(struct tcpcb *tp, uint32_t len)
+{
+	struct tcp_bbr2_state *st = tcp_bbr2_get(tp);
+
+	if (st == NULL || tp->snd_max == tp->snd_una)	/* no ACK to wake us */
+		return 1;
+#ifdef TCP_BBR2_NO_GATE
+	return 1;	/* test build: the window alone limits sending */
+#else
+	if ((uint64_t)tcp_bbr2_inflight(tp, tp->snd_una) + len >
+	    bbr2_send_limit(&st->cc)) {
+		TCP_BBR2_COUNT(denied);
+		return 0;
+	}
+	TCP_BBR2_COUNT(allowed);
+	return 1;
+#endif
+}
+
+/*---------------- NEW CODE ----------------*/
+int
+tcp_bbr2_pacing_allow(struct tcpcb *tp, uint32_t len)
+{
+	struct tcp_bbr2_state *st = tcp_bbr2_get(tp);
+	uint64_t inflight, limit;
+
+	if (st == NULL || tp->snd_max == tp->snd_una)	/* no ACK to wake us */
+		return 1;
+#ifdef TCP_BBR2_NO_GATE
+	return 1;	/* test build: the window alone limits sending */
+#else
+	inflight = tcp_bbr2_inflight(tp, tp->snd_una);
+	limit = bbr2_send_limit(&st->cc);
+
+	/*
+	 * Fail-open when the limit is unusable (below what is already
+	 * in flight, or zero/INF). Otherwise the gate can wedge
+	 * permanently: every send denied, no ACK generated for new
+	 * data, inflight never drains, connection stalls until RTO.
+	 */
+	if (limit == 0 || limit == BBR2_INF || limit < inflight) {
+		TCP_BBR2_COUNT(allowed);
+		return 1;
+	}
+	if (inflight + len > limit) {
+		TCP_BBR2_COUNT(denied);
+		return 0;
+	}
+	TCP_BBR2_COUNT(allowed);
+	return 1;
+#endif
+}
+
+/* What changed: added inflight and limit locals; added fail-open
+ * condition (limit==0 || limit==INF || limit<inflight) -> return 1. */
+
+
+/*============================================================================
+ * FIX 4 — tcp_bbr2.c :: app_limited in tcp_bbr2_on_send()
+ *
+ * WHY:
+ *   Your log shows inflight=64350 vs cwnd=403767 (inflight 6x smaller than
+ *   cwnd) while sbc=311848 shbi=311848 (send buffer full — the app has
+ *   data). The current condition:
+ *       app_limited = ... && so_snd.sb_cc <= outstanding
+ *                        && inflight < st->cc.cwnd;
+ *   marks almost every segment app_limited=true whenever cwnd is not full.
+ *   In update_bandwidth():
+ *       if (!rs->app_limited || rate >= b->max_bw)
+ *           b->bw_filter[1] = max64(b->bw_filter[1], rate);
+ *   an app_limited sample is ignored unless it exceeds the current max_bw.
+ *   When max_bw is low and cwnd is small, every sample is suppressed ->
+ *   max_bw never rises -> cwnd stays small -> deadlock.
+ *   That is why your maxbw is stuck at 1580 kbit/s after 88,325 samples.
+ *
+ *   app_limited should mean ONLY "the app has nothing more to send" —
+ *   everything in the send buffer is already in flight.
+ *============================================================================*/
+
+/*---------------- PREVIOUS CODE (inside tcp_bbr2_on_send) ----------------*/
+	/* application has nothing more to give and the window is not full */
+	app_limited = tp->sock != NULL &&
+	    tp->sock->so_snd.sb_cc <= outstanding && inflight < st->cc.cwnd;
+	if (app_limited)
+		st->app_limited_until = st->delivered + inflight;
+
+/*---------------- NEW CODE (inside tcp_bbr2_on_send) ----------------*/
+	/*
+	 * app-limited means the application has no more data to send
+	 * (everything in the send buffer is already in flight).
+	 * Do NOT also require (inflight < cwnd): that marks the
+	 * connection app-limited whenever cwnd is small, which
+	 * suppresses the rate samples that would raise max_bw, and
+	 * leaves the connection stuck at a low rate after a path
+	 * change (delay introduced mid-flow).
+	 */
+	app_limited = tp->sock != NULL &&
+	    tp->sock->so_snd.sb_cc <= outstanding;
+	if (app_limited)
+		st->app_limited_until = st->delivered + inflight;
+
+/* What changed: dropped the "&& inflight < st->cc.cwnd" clause.
+ * Keep the inflight variable — it is used later in m->tx_in_flight = inflight; */
+
+
+/*============================================================================
+ * FIX 5 — tcp_bbr2.c :: interval_us = 0 discard in tcp_bbr2_on_ack()
+ *
+ * WHY:
+ *   With 700 ms RTT, need = max(min_rtt_us, TCP_BBR2_RATE_FLOOR_US) =
+ *   700,000 us. The snapshot ring (TCP_BBR2_SNAPS=16, SNAP_GAP_US=500)
+ *   holds only ~8 s of history. During the first several seconds after a
+ *   path change, no snapshot is 700 ms old, tcp_bbr2_window() returns 0,
+ *   and the code sets rs.interval_us = 0. Then update_bandwidth() does:
+ *       if (!rs->has_sample || rs->interval_us == 0 || rs->delivered == 0)
+ *           return;
+ *   — sample discarded, max_bw never updates. Keeping the raw interval
+ *   lets max_bw grow from the first sample.
+ *============================================================================*/
+
+/*---------------- PREVIOUS CODE (inside tcp_bbr2_on_ack) ----------------*/
+		if (rs.interval_us < need) {
+			uint64_t wd, wi;
+
+			if (tcp_bbr2_window(st, now, need, &wd, &wi)) {
+				rs.delivered = wd;
+				rs.interval_us = wi;
+			} else {
+				rs.interval_us = 0; /* no history yet */
+			}
+		}
+
+/*---------------- NEW CODE (inside tcp_bbr2_on_ack) ----------------*/
+		if (rs.interval_us < need) {
+			uint64_t wd, wi;
+
+			if (tcp_bbr2_window(st, now, need, &wd, &wi)) {
+				rs.delivered = wd;
+				rs.interval_us = wi;
+			}
+			/*
+			 * No snapshot old enough yet. Keep the raw
+			 * interval rather than zeroing it: update_bandwidth()
+			 * skips a zero interval, which freezes max_bw at a
+			 * stale value. On a high-RTT path the snapshot ring
+			 * is not yet deep enough during the first seconds
+			 * after a path change.
+			 */
+		}
+
+/* What changed: removed the
+ * "else { rs.interval_us = 0; /* no history yet */ }" branch. */
+
+
+/*============================================================================
+ * OPTIONAL FIX 6 — tcp_output.c :: remove debug printf in pacing gate
+ *
+ * WHY: debug leftover — fires on every pacing denial.
+ *============================================================================*/
+
+/*---------------- PREVIOUS CODE (inside tcp_output_send) ----------------*/
+		if (tp->tcp_cc_index == TCP_CC_ALGO_BBR2_INDEX &&
+		    !(tp->t_flags & TF_ACKNOW) &&
+		    !(tp->t_flagsext & TF_SENT_TLPROBE) &&
+		    !tcp_bbr2_pacing_allow(tp, (uint32_t)len)) {
+			//*sendalot = 0;
+			printf("{{{{{{{{{{{{{{{{{{{{}}}}}}}}}}}}}}}}}}}}\n");
+			goto just_return;
+		}
+
+/*---------------- NEW CODE (inside tcp_output_send) ----------------*/
+		if (tp->tcp_cc_index == TCP_CC_ALGO_BBR2_INDEX &&
+		    !(tp->t_flags & TF_ACKNOW) &&
+		    !(tp->t_flagsext & TF_SENT_TLPROBE) &&
+		    !tcp_bbr2_pacing_allow(tp, (uint32_t)len)) {
+			//*sendalot = 0;
+			goto just_return;
+		}
+
+/* What changed: removed the printf("{{{{...") line. */
+
+
+/*============================================================================
+ * SUMMARY TABLE
+ *
+ *  #   File          Function                 Change                                Root cause fixed
+ *  1   bbr2.c        set_pacing_rate()        Delete pacing_gain=bbr2_bdp(...),    pacing_gain corruption ->
+ *                                              3 printfs, 10 Mbps floor              SEND LIMIT 58<->6.8MB ->
+ *                                                                                    collapse/fluctuation
+ *  2   bbr2.c        bbr2_send_limit(),       Delete debug printfs                 hot-path print jitter
+ *                    bbr2_bdp()
+ *  3   tcp_bbr2.c    tcp_bbr2_pacing_allow()  Fail-open when limit==0/INF/<inflight permanent gate wedge ->
+ *                                                                                    5-20 Mbps stall
+ *  4   tcp_bbr2.c    tcp_bbr2_on_send()       app_limited = only sb_cc <= outstanding samples suppressed ->
+ *                                                                                    maxbw stuck at 1580 kbit/s
+ *  5   tcp_bbr2.c    tcp_bbr2_on_ack()        Keep raw interval, don't zero it       samples discarded on
+ *                                                                                    700 ms RTT -> maxbw can't grow
+ *  6   tcp_output.c  pacing gate              Remove printf("{{{{...")             debug noise
+ *  (opt)
+ *============================================================================*/
+
+
+/*============================================================================
+ * REBUILD
+ *
+ * Only these files changed:
+ *   bbr2.c        (FIX 1, 2)
+ *   tcp_bbr2.c    (FIX 3, 4, 5)
+ *   tcp_output.c  (FIX 6, optional)
+ *
+ * No header changes -> no full rebuild needed. If your build system
+ * doesn't track this, do a clean rebuild of the TCP files.
+ *============================================================================*/
+
+
+/*============================================================================
+ * HOW TO VERIFY AFTER REBUILD
+ *
+ * Run the mid-flow delay test (traffic running, then start Spirent GUI with
+ * 350 + 350 ms). Check the "bbr2 flow=" log line:
+ *
+ *   Field               Before (your logs)      Expected after fix
+ *   ------------------  ---------------------  ----------------------------
+ *   SEND LIMIT prints   58 <-> 6,823,687        stable, roughly bw*minrtt*gain/1e6
+ *                                               (hundreds of KB)
+ *   maxbw               1580 kbit/s stuck       climbs over seconds toward real rate
+ *   bw                  1586 kbit/s             follows maxbw
+ *   inflight vs cwnd    64350 vs 403767         inflight approaches cwnd
+ *   minrtt              698579 us (correct)     stays ~700 ms (correct)
+ *   lost, rec           0, 0                    stay 0 on delay-only path
+ *   samples             increasing              increasing
+ *
+ * If maxbw STILL stays low after these changes, the remaining anomaly is
+ * "hi=1" in your log (inflight_hi = 1 instead of BBR2_INF or a byte value).
+ * That is a separate issue I could not locate from the code you sent —
+ * nothing in check_startup()/adapt_upper_bound() can set it to 1 (the floor
+ * is min_cwnd = 4*MSS = 5840). If it persists, send me:
+ *   - the exact value of inflight_hi at connection init and after the first
+ *     recovery
+ *   - 20-30 "bbr2 flow=" lines from the recovery period (showing mode,
+ *     phase, maxbw, bw, cwnd, inflight, samples)
+ * and I'll trace it.
+ *============================================================================*/
